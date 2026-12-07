@@ -1,8 +1,10 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
+import { useSocket } from '../../contexts/SocketContext';
 const API_URL = process.env.REACT_APP_API_URL || "http://localhost:3001";
 
 const UserList = ({ onSelectUser, onClose }) => {
+  const { onlineUsers } = useSocket();
   const [users, setUsers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
@@ -377,16 +379,16 @@ const UserList = ({ onSelectUser, onClose }) => {
                     <span style={{
                       width: '8px',
                       height: '8px',
-                      background: otherUser.online ? '#3ba55d' : '#747f8d',
+                      background: onlineUsers.has(String(otherUser._id)) ? '#3ba55d' : '#747f8d',
                       borderRadius: '50%',
-                      animation: otherUser.online ? 'statusPulse 2s infinite' : 'none'
+                      animation: onlineUsers.has(String(otherUser._id)) ? 'statusPulse 2s infinite' : 'none'
                     }}></span>
                     <span style={{
-                      color: otherUser.online ? '#3ba55d' : '#747f8d',
+                      color: onlineUsers.has(String(otherUser._id)) ? '#3ba55d' : '#747f8d',
                       fontSize: '12px',
                       fontWeight: '600'
                     }}>
-                      {otherUser.online ? 'Online' : 'Offline'}
+                      {onlineUsers.has(String(otherUser._id)) ? 'Online' : 'Offline'}
                     </span>
                   </div>
                 </div>

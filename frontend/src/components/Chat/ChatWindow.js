@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
 import { toast } from 'react-toastify';
 import FriendProfileModal from '../Friends/FriendProfileModal';
@@ -48,7 +48,38 @@ const EMOJIS = [
   '🌈', '❄️', '⛄', '🌙', '🌛', '🌜', '🌝', '🌚', '🌞', '🪐', '🌍', '🌎',
 ];
 
-const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onBack, isMobile, typingUser, onEditMessage, onReactMessage, onDeleteMessage }) => {
+const formatLastSeen = (timestamp) => {
+  if (!timestamp) return 'Offline';
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return 'Offline';
+
+  const minutes = Math.floor((Date.now() - date.getTime()) / 60000);
+  if (minutes < 1) return 'Last seen just now';
+  if (minutes < 60) return `Last seen ${minutes} min ago`;
+
+  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (date.toDateString() === new Date().toDateString()) return `Last seen today at ${time}`;
+  if (date.toDateString() === yesterday.toDateString()) return `Last seen yesterday at ${time}`;
+  return `Last seen ${date.toLocaleDateString()} at ${time}`;
+};
+
+const ChatWindow = ({
+  room,
+  messages,
+  onSendMessage,
+  onTyping,
+  onDeleteRoom,
+  onBack,
+  isMobile,
+  typingUser,
+  onEditMessage,
+  onReactMessage,
+  onDeleteMessage,
+  onlineUsers = new Set(),
+  lastSeenMap = {}
+}) => {
   const { user } = useAuth();
   const [message, setMessage] = useState('');
   const [isTyping, setIsTyping] = useState(false);
@@ -72,9 +103,63 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
   const [dragOffset, setDragOffset] = useState(0);
   const [swipingMsgId, setSwipingMsgId] = useState(null);
   const [activeMenuId, setActiveMenuId] = useState(null);
+  // Open the actions menu upward when there isn't room below the message
+  const [menuOpensUp, setMenuOpensUp] = useState(false);
+  // Show the reaction bar below the message when it is at the top of the list
+  const [reactionBarBelow, setReactionBarBelow] = useState(false);
+  const typingTimeoutRef = useRef(null);
+  const isFirstScrollRef = useRef(true);
+  const [, setTick] = useState(0);
 
-  // Robust check for the other person in a 1v1 chat
-  const otherParticipant = room.participants?.filter(p => p._id !== user?._id)[0] || room.participants?.[0];
+  // Robust check for the other person in a 1v1 chat (compare ids as strings)
+  const myId = String(user?._id || '');
+  const otherParticipant = room.participants?.find(p => String(p._id) !== myId) || room.participants?.[0];
+  const otherId = String(otherParticipant?._id || '');
+  const isOtherOnline = onlineUsers.has(otherId);
+  const otherLastSeen = lastSeenMap[otherId] || otherParticipant?.lastSeen;
+
+  // Re-render every minute so "Last seen X min ago" stays accurate
+  useEffect(() => {
+    const interval = setInterval(() => setTick(t => t + 1), 60000);
+    return () => clearInterval(interval);
+  }, []);
+
+  useEffect(() => () => clearTimeout(typingTimeoutRef.current), []);
+
+  // Static decorative particles (previously re-randomised on every keystroke)
+  const particles = useMemo(() => (
+    Array.from({ length: isMobile ? 8 : 15 }).map((_, i) => ({
+      id: i,
+      left: Math.random() * 100,
+      top: Math.random() * 100,
+      delay: Math.random() * 2,
+      duration: Math.random() * 5 + 3
+    }))
+  ), [isMobile]);
+
+  const spaceAround = (el) => {
+    const container = messagesContainerRef.current;
+    if (!el || !container) return { above: Infinity, below: Infinity };
+    const r = el.getBoundingClientRect();
+    const c = container.getBoundingClientRect();
+    return { above: r.top - c.top, below: c.bottom - r.bottom };
+  };
+
+  const toggleMenu = (e, msgId) => {
+    e.stopPropagation();
+    if (activeMenuId === msgId) {
+      setActiveMenuId(null);
+      return;
+    }
+    const bubble = e.currentTarget.closest('.message-bubble');
+    setMenuOpensUp(spaceAround(bubble).below < 190);
+    setActiveMenuId(msgId);
+  };
+
+  const handleMessageMouseEnter = (e, msgId) => {
+    setHoveredMsgId(msgId);
+    setReactionBarBelow(spaceAround(e.currentTarget).above < 56);
+  };
 
   useEffect(() => {
     // Generate responsive stars only once or when isMobile changes
@@ -104,9 +189,34 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
     }
   };
 
+  // Jump straight to the bottom when a chat opens, then scroll smoothly
+  // only for newly added messages (not for edits/reactions/deletes).
+  const lastMessageId = messages[messages.length - 1]?._id;
   useEffect(() => {
-    scrollToBottom();
-  }, [messages]);
+    if (!lastMessageId) return;
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    if (isFirstScrollRef.current) {
+      container.scrollTop = container.scrollHeight;
+      isFirstScrollRef.current = false;
+    } else {
+      scrollToBottom();
+    }
+  }, [lastMessageId]);
+
+  useEffect(() => {
+    if (!typingUser) return;
+    const el = messagesContainerRef.current;
+    if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 150) scrollToBottom();
+  }, [typingUser]);
+
+  const stopTyping = () => {
+    clearTimeout(typingTimeoutRef.current);
+    if (isTyping) {
+      setIsTyping(false);
+      onTyping(false);
+    }
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -120,10 +230,11 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
       if (fileInputRef.current) fileInputRef.current.value = '';
       
       setIsUploading(true);
+      const currentAttachment = attachment;
+      const currentReply = replyingTo;
+      stopTyping();
       try {
-        await onSendMessage(currentMessage, attachment, replyId);
-        setIsTyping(false);
-        onTyping(false);
+        await onSendMessage(currentMessage, currentAttachment, replyId);
         
         // Refocus textarea after send to keep keyboard open on mobile
         setTimeout(() => {
@@ -132,7 +243,10 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
       } catch (error) {
         // If it failed, we might want to restore the message, but for now just log
         console.error(error);
-        setMessage(currentMessage); // Restore message on failure
+        // Restore what the user was sending so nothing is lost
+        setMessage(currentMessage);
+        setAttachment(currentAttachment);
+        setReplyingTo(currentReply);
       } finally {
         setIsUploading(false);
       }
@@ -151,19 +265,27 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
   };
 
   const handleChange = (e) => {
-    setMessage(e.target.value);
+    const value = e.target.value;
+    setMessage(value);
 
-    if (!isTyping && e.target.value.trim()) {
+    if (!value.trim()) {
+      stopTyping();
+      return;
+    }
+    if (!isTyping) {
       setIsTyping(true);
       onTyping(true);
-    } else if (isTyping && !e.target.value.trim()) {
+    }
+    // Auto-stop the typing indicator after 3s without keystrokes
+    clearTimeout(typingTimeoutRef.current);
+    typingTimeoutRef.current = setTimeout(() => {
       setIsTyping(false);
       onTyping(false);
-    }
+    }, 3000);
   };
 
-  const handleKeyPress = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+  const handleKeyDown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleSubmit(e);
     }
@@ -214,6 +336,9 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
   };
 
   const handleDragStart = (e, msgId) => {
+    // Don't start a swipe when pressing buttons/menus/inputs inside a message
+    if (e.target.closest('button, a, textarea, input, video, .message-actions-dropdown, .reaction-bar')) return;
+    if (e.type === 'mousedown' && e.button !== 0) return;
     const clientX = e.type.startsWith('touch') ? e.touches[0].clientX : e.clientX;
     setDragStartX(clientX);
     setSwipingMsgId(msgId);
@@ -278,10 +403,6 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
     });
   };
 
-  function formatLastSeen(timestamp) {
-    const date = new Date(timestamp);
-    return date.toLocaleString(); // or a custom formatter
-  }
 
   return (
     <div className="chat-window-container">
@@ -353,16 +474,16 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
               alt={otherParticipant?.name}
               className="user-avatar"
             />
-            {otherParticipant?.online && (
+            {isOtherOnline && (
               <div className="online-indicator" />
             )}
           </div>
           <div className="user-info">
             <div className="user-name">{otherParticipant?.name || 'Unknown User'}</div>
             <div className="user-status">
-              <div className={`status-dot ${otherParticipant?.online ? 'online' : 'offline'}`} />
+              <div className={`status-dot ${isOtherOnline ? 'online' : 'offline'}`} />
               <span className="status-text">
-                {otherParticipant?.online ? 'Online' : `Last seen ${formatLastSeen(otherParticipant?.lastSeen)}`}
+                {typingUser ? 'typing...' : (isOtherOnline ? 'Online' : formatLastSeen(otherLastSeen))}
               </span>
 
             </div>
@@ -390,15 +511,15 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
       <div className="messages-container" ref={messagesContainerRef}>
 
         <div className="messages-particles">
-          {Array.from({ length: isMobile ? 8 : 15 }).map((_, i) => (
+          {particles.map(p => (
             <div
-              key={i}
+              key={p.id}
               className="messages-particle"
               style={{
-                left: `${Math.random() * 100}%`,
-                top: `${Math.random() * 100}%`,
-                animationDelay: `${Math.random() * 2}s`,
-                animationDuration: `${Math.random() * 5 + 3}s`
+                left: `${p.left}%`,
+                top: `${p.top}%`,
+                animationDelay: `${p.delay}s`,
+                animationDuration: `${p.duration}s`
               }}
             />
           ))}
@@ -408,7 +529,7 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
           ? messages.filter(m => m.content && m.content.toLowerCase().includes(searchQuery.toLowerCase()))
           : messages
         ).map((msg, index, displayedArr) => {
-          const isOwnMessage = msg.sender?._id === user?._id;
+          const isOwnMessage = String(msg.sender?._id || msg.sender) === myId;
           const messageDate = new Date(msg.createdAt);
           const previousMsg = index > 0 ? displayedArr[index - 1] : null;
           const previousDate = previousMsg ? new Date(previousMsg.createdAt) : null;
@@ -450,8 +571,8 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
               )}
             <div
               id={`msg-${msg._id}`}
-              className={`message-wrapper ${isOwnMessage ? 'own-message' : 'other-message'} ${msg.deleted ? 'deleted-message' : ''} ${swipingMsgId === msg._id ? 'is-swiping' : ''}`}
-              onMouseEnter={() => setHoveredMsgId(msg._id)}
+              className={`message-wrapper ${isOwnMessage ? 'own-message' : 'other-message'} ${msg.deleted ? 'deleted-message' : ''} ${swipingMsgId === msg._id ? 'is-swiping' : ''} ${isHovered ? 'is-hovered' : ''} ${activeMenuId === msg._id ? 'menu-open' : ''}`}
+              onMouseEnter={(e) => handleMessageMouseEnter(e, msg._id)}
               onMouseLeave={() => { setHoveredMsgId(null); if (swipingMsgId === msg._id) handleDragEnd(); }}
               onTouchStart={(e) => handleTouchStart(e, msg._id)}
               onTouchMove={handleTouchMove}
@@ -496,7 +617,7 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
 
                 {/* Hover reaction bar - ONLY emojis now */}
                 {isHovered && !isEditing && !msg.deleted && (
-                  <div className={`reaction-bar ${isOwnMessage ? 'reaction-bar-own' : 'reaction-bar-other'}`}>
+                  <div className={`reaction-bar ${isOwnMessage ? 'reaction-bar-own' : 'reaction-bar-other'} ${reactionBarBelow ? 'reaction-bar-below' : ''}`}>
                     {QUICK_REACTIONS.map(emoji => (
                       <button key={emoji} className="reaction-btn" onClick={() => onReactMessage(msg._id, emoji)}>
                         {emoji}
@@ -513,32 +634,34 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
                     <div className="message-menu-container">
                       <button 
                         className="message-menu-trigger" 
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setActiveMenuId(activeMenuId === msg._id ? null : msg._id);
-                        }}
+                        onClick={(e) => toggleMenu(e, msg._id)}
                       >
                         <span style={{ position: 'relative', top: '-1px' }}>▼</span>
                       </button>
                     </div>
                   )}
                   {activeMenuId === msg._id && (
-                    <div className={`message-actions-dropdown ${isOwnMessage ? 'dropdown-own' : 'dropdown-other'}`}>
+                    <div className={`message-actions-dropdown ${isOwnMessage ? 'dropdown-own' : 'dropdown-other'} ${menuOpensUp ? 'dropdown-up' : ''}`}>
                       <button onClick={() => { handleReply(msg); setActiveMenuId(null); }}>
                         Reply
                       </button>
-                      <button onClick={() => { 
-                        navigator.clipboard.writeText(msg.content || ''); 
-                        setActiveMenuId(null); 
-                        toast.success('Message copied'); 
-                      }}>
-                        Copy Message
-                      </button>
+                      {msg.content && (
+                        <button onClick={() => {
+                          navigator.clipboard?.writeText(msg.content)
+                            .then(() => toast.success('Message copied'))
+                            .catch(() => toast.error('Could not copy message'));
+                          setActiveMenuId(null);
+                        }}>
+                          Copy Message
+                        </button>
+                      )}
                       {isOwnMessage && (
                         <>
-                          <button onClick={() => { setEditingMsgId(msg._id); setEditContent(msg.content || ''); setActiveMenuId(null); }}>
-                            Edit
-                          </button>
+                          {msg.type === 'text' && (
+                            <button onClick={() => { setEditingMsgId(msg._id); setEditContent(msg.content || ''); setActiveMenuId(null); }}>
+                              Edit
+                            </button>
+                          )}
                           <button className="delete-option" onClick={() => { if(window.confirm('Delete this message?')) onDeleteMessage(msg._id); setActiveMenuId(null); }}>
                             Delete
                           </button>
@@ -563,10 +686,10 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
                   {msg.type === 'image' && msg.mediaUrl && !msg.deleted && (
                     <img src={msg.mediaUrl} alt="attachment" className="message-image" />
                   )}
-                  {msg.type === 'video' && msg.mediaUrl && (
+                  {msg.type === 'video' && msg.mediaUrl && !msg.deleted && (
                     <video controls src={msg.mediaUrl} className="message-video" />
                   )}
-                  {msg.type === 'file' && msg.mediaUrl && (
+                  {msg.type === 'file' && msg.mediaUrl && !msg.deleted && (
                     <a href={msg.mediaUrl} target="_blank" rel="noopener noreferrer" className="message-file-link">
                       <span className="file-icon">📄</span>
                       <span className="file-name">{msg.mediaName || 'Attachment'}</span>
@@ -593,7 +716,7 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
                       msg.content && <span className="message-text">{renderHighlightedText(msg.content)}</span>
                     )
                   )}
-                  {msg.editedAt && !isEditing && <span className="edited-label"> (edited)</span>}
+                  {msg.editedAt && !isEditing && !msg.deleted && <span className="edited-label"> (edited)</span>}
                   
                   <div className="message-info-inline">
                     <span className="message-time">
@@ -603,8 +726,8 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
                       }
                     </span>
                     {isOwnMessage && (
-                      <span className={`read-indicator ${msg.read ? 'seen' : (msg.delivered ? 'delivered' : 'sent')}`}>
-                        {msg.read ? '✓✓' : (msg.delivered ? '✓✓' : '✓')}
+                      <span className={`read-indicator ${msg.read ? 'seen' : (isOtherOnline ? 'delivered' : 'sent')}`}>
+                        {msg.read || isOtherOnline ? '✓✓' : '✓'}
                       </span>
                     )}
                   </div>
@@ -614,7 +737,7 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
                 {Object.keys(reactionGroups).length > 0 && (
                   <div className="reactions-display">
                     {Object.entries(reactionGroups).map(([emoji, reactors]) => {
-                      const iMine = reactors.some(r => (r.userId?._id || r.userId) === user?._id);
+                      const iMine = reactors.some(r => String(r.userId?._id || r.userId) === myId);
                       return (
                         <button key={emoji} className={`reaction-chip${iMine ? ' my-reaction' : ''}`} onClick={() => onReactMessage(msg._id, emoji)}>
                           {emoji} {reactors.length}
@@ -629,8 +752,6 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
             </React.Fragment>
           );
         })}
-        <div ref={messagesEndRef} className="messages-end" />
-
         {/* Typing indicator */}
         {typingUser && (
           <div className="typing-indicator-wrapper">
@@ -646,6 +767,7 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
             </div>
           </div>
         )}
+        <div ref={messagesEndRef} className="messages-end" />
       </div>
 
       <div className="message-input-container">
@@ -718,7 +840,8 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
             ref={textareaRef}
             value={message}
             onChange={handleChange}
-            onKeyPress={handleKeyPress}
+            onKeyDown={handleKeyDown}
+            onBlur={stopTyping}
             onFocus={handleFocus}
             placeholder="Type a message..."
             className="message-textarea"
@@ -1028,6 +1151,18 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
           flex-direction: row;
           position: relative;
           z-index: 1;
+          flex-shrink: 0;
+        }
+
+        /* Each message is its own stacking layer, so later messages were
+           painting over the menu / reaction bar of earlier ones. Lift the
+           active message above its neighbours. */
+        .message-wrapper.is-hovered {
+          z-index: 20;
+        }
+
+        .message-wrapper.menu-open {
+          z-index: 50;
         }
 
         .message-wrapper.own-message {
@@ -1048,6 +1183,7 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
 
         .message-content-wrapper {
           max-width: 100%;
+          min-width: 0;
         }
 
         .message-sender {
@@ -1070,6 +1206,7 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
           border-radius: 18px;
           max-width: 100%;
           word-wrap: break-word;
+          overflow-wrap: anywhere;
           background: #40444b;
           color: #dcddde;
           border-bottom-left-radius: 4px;
@@ -1224,6 +1361,7 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
           animation: reactionFadeIn 0.15s ease;
         }
         .reaction-bar-other { left: 0; }
+        .reaction-bar.reaction-bar-below { bottom: auto; top: 100%; }
         .reaction-bar-own   { right: 0; }
 
         @keyframes reactionFadeIn {
@@ -1840,6 +1978,11 @@ const ChatWindow = ({ room, messages, onSendMessage, onTyping, onDeleteRoom, onB
 
         .dropdown-other {
           left: 0;
+        }
+
+        .message-actions-dropdown.dropdown-up {
+          top: auto;
+          bottom: calc(100% + 5px);
         }
 
         @keyframes dropdownIn {

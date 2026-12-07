@@ -94,6 +94,24 @@ const io = new Server(server, {
   }
 });
 
+// Make io available to REST routes (req.app.get('io'))
+app.set('io', io);
+
+// Send an event to every participant of a room (all of their tabs/devices),
+// whether or not they currently have that chat open.
+const emitToParticipants = (room, event, payload) => {
+  room.participants.forEach(participantId => {
+    io.to(`user:${participantId}`).emit(event, payload);
+  });
+};
+
+const populateMessage = (id) => Message.findById(id)
+  .populate('sender', 'name profilePhoto')
+  .populate({
+    path: 'replyTo',
+    populate: { path: 'sender', select: 'name' }
+  });
+
 io.use(async (socket, next) => {
   try {
     const token = socket.handshake.auth.token;
@@ -111,30 +129,64 @@ io.use(async (socket, next) => {
   }
 });
 
+// userId -> number of open sockets (a user can have several tabs/devices)
 const onlineUsers = new Map();
 
 io.on('connection', (socket) => {
-  console.log('User connected:', socket.userId);
-  onlineUsers.set(socket.userId.toString(), socket.id);
+  const userIdStr = socket.userId.toString();
+  console.log('User connected:', userIdStr);
 
-  User.findByIdAndUpdate(socket.userId, { online: true, lastSeen: new Date() }).exec();
-  socket.broadcast.emit('user-online', { userId: socket.userId });
-  socket.join(`user:${socket.userId}`);
+  const connectionCount = (onlineUsers.get(userIdStr) || 0) + 1;
+  onlineUsers.set(userIdStr, connectionCount);
 
-  socket.on('join-room', (roomId) => {
-    socket.join(roomId);
-    console.log(`User ${socket.userId} joined room: ${roomId}`);
+  socket.join(`user:${userIdStr}`);
+
+  // Tell the new client who is already online
+  socket.emit('online-users', { userIds: [...onlineUsers.keys()] });
+
+  if (connectionCount === 1) {
+    User.findByIdAndUpdate(socket.userId, { online: true, lastSeen: new Date() }).exec();
+    socket.broadcast.emit('user-online', { userId: userIdStr });
+  }
+
+  let currentRoom = null;
+
+  // Returns the room only if this socket's user is a participant
+  const findMyRoom = (roomId) => Room.findOne({ _id: roomId, participants: socket.userId });
+
+  socket.on('join-room', async (roomId) => {
+    try {
+      const room = await findMyRoom(roomId);
+      if (!room) return;
+      if (currentRoom && currentRoom !== roomId) socket.leave(currentRoom);
+      currentRoom = roomId;
+      socket.join(roomId);
+    } catch (error) {
+      console.error('Join room error:', error);
+    }
+  });
+
+  socket.on('leave-room', () => {
+    if (currentRoom) socket.leave(currentRoom);
+    currentRoom = null;
   });
 
   socket.on('send-message', async (data) => {
     try {
-      const { roomId, content, type = 'text', mediaUrl, mediaName, replyTo } = data;
-      const room = await Room.findById(roomId);
-      if (!room) return socket.emit('message-error', { error: 'Room not found' });
+      const { roomId, content, type = 'text', mediaUrl, mediaName, replyTo } = data || {};
+      if (!roomId || (!content?.trim() && !mediaUrl)) return;
+
+      const room = await findMyRoom(roomId);
+      if (!room) return socket.emit('message-error', { error: 'Chat not found' });
+
+      const receiver = room.isGroup
+        ? undefined
+        : room.participants.find(p => p.toString() !== userIdStr);
 
       const message = await Message.create({
         sender: socket.userId,
-        content,
+        receiver,
+        content: content?.trim() || '',
         type,
         mediaUrl,
         mediaName,
@@ -142,29 +194,13 @@ io.on('connection', (socket) => {
         replyTo: replyTo || null
       });
 
-      const populatedMessage = await Message.findById(message._id)
-        .populate('sender', 'name profilePhoto')
-        .populate({
-          path: 'replyTo',
-          populate: { path: 'sender', select: 'name' }
-        });
+      const populatedMessage = await populateMessage(message._id);
 
       room.lastMessage = message._id;
       room.updatedAt = new Date();
       await room.save();
 
-      io.to(roomId).emit('receive-message', populatedMessage);
-      socket.emit('message-sent', populatedMessage);
-
-      room.participants.forEach(participantId => {
-        if (participantId.toString() !== socket.userId.toString()) {
-          io.to(`user:${participantId}`).emit('new-message-notification', {
-            roomId,
-            message: populatedMessage,
-            sender: socket.user
-          });
-        }
-      });
+      emitToParticipants(room, 'receive-message', populatedMessage);
     } catch (error) {
       console.error('Send message error:', error);
       socket.emit('message-error', { error: 'Failed to send message' });
@@ -173,16 +209,18 @@ io.on('connection', (socket) => {
 
   socket.on('edit-message', async (data) => {
     try {
-      const { messageId, content } = data;
+      const { messageId, content } = data || {};
+      if (!content?.trim()) return;
       const message = await Message.findById(messageId);
-      if (!message || message.sender.toString() !== socket.userId.toString()) return;
-      
-      message.content = content;
+      if (!message || message.deleted || message.sender.toString() !== userIdStr) return;
+
+      message.content = content.trim();
       message.editedAt = new Date();
       await message.save();
-      
-      const updated = await Message.findById(messageId).populate('sender', 'name profilePhoto');
-      io.to(message.roomId).emit('message-edited', updated);
+
+      const room = await Room.findById(message.roomId);
+      if (!room) return;
+      emitToParticipants(room, 'message-edited', await populateMessage(messageId));
     } catch (error) {
       console.error('Edit error:', error);
     }
@@ -190,24 +228,26 @@ io.on('connection', (socket) => {
 
   socket.on('react-message', async (data) => {
     try {
-      const { messageId, emoji } = data;
+      const { messageId, emoji } = data || {};
+      if (!emoji) return;
       const message = await Message.findById(messageId);
-      if (!message) return;
+      if (!message || message.deleted) return;
+      const room = await findMyRoom(message.roomId);
+      if (!room) return;
 
       const existingIdx = message.reactions.findIndex(
-        r => r.userId.toString() === socket.userId.toString() && r.emoji === emoji
+        r => r.userId.toString() === userIdStr && r.emoji === emoji
       );
-      
+
       if (existingIdx !== -1) {
         message.reactions.splice(existingIdx, 1);
       } else {
-        message.reactions = message.reactions.filter(r => r.userId.toString() !== socket.userId.toString());
+        message.reactions = message.reactions.filter(r => r.userId.toString() !== userIdStr);
         message.reactions.push({ emoji, userId: socket.userId, userName: socket.user.name });
       }
-      
+
       await message.save();
-      const updated = await Message.findById(messageId).populate('sender', 'name profilePhoto');
-      io.to(message.roomId).emit('message-reacted', updated);
+      emitToParticipants(room, 'message-reacted', await populateMessage(messageId));
     } catch (error) {
       console.error('React error:', error);
     }
@@ -215,33 +255,65 @@ io.on('connection', (socket) => {
 
   socket.on('delete-message', async (data) => {
     try {
-      const { messageId } = data;
+      const { messageId } = data || {};
       const message = await Message.findById(messageId);
-      if (!message || message.sender.toString() !== socket.userId.toString()) return;
+      if (!message || message.sender.toString() !== userIdStr) return;
 
       message.deleted = true;
       message.deletedAt = new Date();
+      message.reactions = [];
       await message.save();
 
-      io.to(message.roomId).emit('message-deleted', { messageId, roomId: message.roomId });
+      const room = await Room.findById(message.roomId);
+      if (!room) return;
+      emitToParticipants(room, 'message-deleted', { messageId, roomId: message.roomId });
     } catch (error) {
       console.error('Delete error:', error);
     }
   });
 
   socket.on('typing', (data) => {
-    const { roomId, isTyping } = data;
+    const { roomId, isTyping } = data || {};
+    if (!roomId || roomId !== currentRoom) return;
     socket.to(roomId).emit('user-typing', {
-      userId: socket.userId,
+      roomId,
+      userId: userIdStr,
       userName: socket.user.name,
       isTyping
     });
   });
 
+  // Mark all messages from others in a room as read
+  socket.on('mark-read', async (data) => {
+    try {
+      const { roomId } = data || {};
+      if (!roomId) return;
+      const room = await findMyRoom(roomId);
+      if (!room) return;
+
+      const result = await Message.updateMany(
+        { roomId, sender: { $ne: socket.userId }, read: false },
+        { read: true, readAt: new Date() }
+      );
+      if (result.modifiedCount > 0) {
+        emitToParticipants(room, 'messages-read', { roomId, readerId: userIdStr });
+      }
+    } catch (error) {
+      console.error('Mark read error:', error);
+    }
+  });
+
   socket.on('disconnect', async () => {
-    onlineUsers.delete(socket.userId.toString());
-    await User.findByIdAndUpdate(socket.userId, { online: false, lastSeen: new Date() });
-    socket.broadcast.emit('user-offline', { userId: socket.userId });
+    const remaining = (onlineUsers.get(userIdStr) || 1) - 1;
+    if (remaining > 0) {
+      onlineUsers.set(userIdStr, remaining);
+      return;
+    }
+    onlineUsers.delete(userIdStr);
+
+    const lastSeen = new Date();
+    await User.findByIdAndUpdate(socket.userId, { online: false, lastSeen });
+    socket.broadcast.emit('user-offline', { userId: userIdStr, lastSeen });
   });
 });
 

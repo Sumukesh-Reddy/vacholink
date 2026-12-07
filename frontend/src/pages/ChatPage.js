@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { useSocket } from '../contexts/SocketContext';
 import axios from 'axios';
@@ -11,7 +11,7 @@ const API_URL = process.env.REACT_APP_API_URL || "http://localhost:3001";
 
 const ChatPage = () => {
   const { user } = useAuth();
-  const { socket, onlineUsers } = useSocket();
+  const { socket, onlineUsers, lastSeenMap } = useSocket();
   const [rooms, setRooms] = useState([]);
   const [selectedRoom, setSelectedRoom] = useState(null);
   const [messages, setMessages] = useState([]);
@@ -86,101 +86,212 @@ const ChatPage = () => {
     return () => clearInterval(cometInterval);
   }, [isMobile]);
 
+  // Keep the latest selected room id in a ref so async callbacks and socket
+  // handlers never act on a stale room (prevents one chat's messages from
+  // showing up in another when switching quickly).
+  const selectedRoomIdRef = useRef(null);
+  useEffect(() => {
+    selectedRoomIdRef.current = selectedRoom?._id || null;
+  }, [selectedRoom]);
+
+  const isMobileRef = useRef(isMobile);
+  useEffect(() => {
+    isMobileRef.current = isMobile;
+  }, [isMobile]);
+
+  const roomsRef = useRef(rooms);
+  useEffect(() => {
+    roomsRef.current = rooms;
+  }, [rooms]);
+
   const fetchMessages = useCallback(async (roomId) => {
     try {
       const response = await axios.get(`${API_URL}/api/chat/messages/${roomId}`);
+      // Ignore responses for a chat the user has already navigated away from
+      if (selectedRoomIdRef.current !== roomId) return;
       setMessages(response.data.messages);
     } catch (error) {
-      toast.error('Failed to load messages');
+      if (selectedRoomIdRef.current === roomId) {
+        toast.error('Failed to load messages');
+      }
     }
   }, []);
 
-  const fetchChatRooms = useCallback(async () => {
+  const openRoom = useCallback((room) => {
+    selectedRoomIdRef.current = room._id;
+    setSelectedRoom(room);
+    setMessages([]);
+    setTypingUser(null);
+    setRooms(prev => prev.map(r => (r._id === room._id ? { ...r, unreadCount: 0 } : r)));
+    fetchMessages(room._id);
+  }, [fetchMessages]);
+
+  const fetchChatRooms = useCallback(async ({ autoSelect = false } = {}) => {
     try {
       const response = await axios.get(`${API_URL}/api/chat/rooms`);
-      setRooms(response.data.rooms);
+      const fetchedRooms = response.data.rooms || [];
+      setRooms(fetchedRooms);
 
-      if (!isMobile && response.data.rooms.length > 0 && !selectedRoom) {
-        setSelectedRoom(response.data.rooms[0]);
-        fetchMessages(response.data.rooms[0]._id);
+      if (autoSelect && !isMobileRef.current && fetchedRooms.length > 0 && !selectedRoomIdRef.current) {
+        openRoom(fetchedRooms[0]);
       }
     } catch (error) {
       toast.error('Failed to load chat rooms');
     } finally {
       setLoading(false);
     }
-  }, [selectedRoom, isMobile, fetchMessages]);
+  }, [openRoom]);
 
+  // Load rooms once per logged-in user (not again on every chat selection)
   useEffect(() => {
-    fetchChatRooms();
-  }, [user, fetchChatRooms]);
-
-  useEffect(() => {
-    if (socket && selectedRoom) {
-      socket.emit('join-room', selectedRoom._id);
-    } else if (socket && !selectedRoom) {
-      // Leave all rooms when no room is selected (going back)
-      socket.emit('leave-room');
+    if (user?._id) {
+      fetchChatRooms({ autoSelect: true });
     }
-  }, [socket, selectedRoom, isMobile]);
+  }, [user?._id, fetchChatRooms]);
 
+  // Join / leave the socket room of the open chat (and re-join after a reconnect)
   useEffect(() => {
     if (!socket) return;
 
-    const handleIncomingMessage = (message) => {
-      setRooms(prevRooms => prevRooms.map(room =>
-        room._id === message.roomId
-          ? { ...room, lastMessage: message, updatedAt: new Date().toISOString() }
-          : room
-      ));
-      setMessages(prev => (
-        selectedRoom && message.roomId === selectedRoom._id
-          ? [...prev, message] : prev
-      ));
+    const join = () => {
+      if (selectedRoom) {
+        socket.emit('join-room', selectedRoom._id);
+        socket.emit('mark-read', { roomId: selectedRoom._id });
+      } else {
+        socket.emit('leave-room');
+      }
     };
 
-    const handleUserTyping = ({ userName, isTyping }) => {
-      if (!selectedRoom) return;
+    join();
+    socket.on('connect', join);
+    return () => {
+      socket.off('connect', join);
+    };
+  }, [socket, selectedRoom]);
+
+  useEffect(() => {
+    if (!socket) return;
+    const myId = String(user?._id || '');
+
+    const handleIncomingMessage = (message) => {
+      const roomId = String(message.roomId);
+      const isOpen = selectedRoomIdRef.current === roomId;
+      const isFromMe = String(message.sender?._id || message.sender) === myId;
+
+      if (!roomsRef.current.some(r => r._id === roomId)) {
+        // A chat someone just started with us: load it into the sidebar
+        fetchChatRooms();
+      } else {
+        setRooms(prevRooms => prevRooms.map(room =>
+          room._id === roomId
+            ? {
+                ...room,
+                lastMessage: message,
+                updatedAt: message.createdAt || new Date().toISOString(),
+                unreadCount: isOpen || isFromMe ? 0 : (room.unreadCount || 0) + 1
+              }
+            : room
+        ));
+      }
+
+      if (isOpen) {
+        setMessages(prev => (
+          prev.some(m => m._id === message._id) ? prev : [...prev, message]
+        ));
+        if (!isFromMe) {
+          setTypingUser(null);
+          socket.emit('mark-read', { roomId });
+        }
+      }
+    };
+
+    const handleUserTyping = ({ roomId, userId, userName, isTyping }) => {
+      if (String(userId) === myId) return;
+      if (!roomId || roomId !== selectedRoomIdRef.current) return;
       setTypingUser(isTyping ? userName : null);
     };
 
-    const handleMessageEdited = (updatedMsg) => {
-      setMessages(prev => prev.map(m => m._id === updatedMsg._id ? updatedMsg : m));
-    };
-
-    const handleMessageReacted = (updatedMsg) => {
-      setMessages(prev => prev.map(m => m._id === updatedMsg._id ? updatedMsg : m));
+    const replaceMessage = (updatedMsg) => {
+      setMessages(prev => prev.map(m => (m._id === updatedMsg._id ? { ...m, ...updatedMsg } : m)));
+      setRooms(prev => prev.map(r => (
+        r.lastMessage?._id === updatedMsg._id ? { ...r, lastMessage: { ...r.lastMessage, ...updatedMsg } } : r
+      )));
     };
 
     const handleMessageDeleted = ({ messageId }) => {
-      setMessages(prev => prev.map(m => 
-        m._id === messageId ? { ...m, deleted: true, content: 'This message was deleted' } : m
+      setMessages(prev => prev.map(m =>
+        m._id === messageId ? { ...m, deleted: true, content: '', reactions: [] } : m
       ));
+      setRooms(prev => prev.map(r => (
+        r.lastMessage?._id === messageId ? { ...r, lastMessage: { ...r.lastMessage, deleted: true } } : r
+      )));
+    };
+
+    const handleRoomDeleted = ({ roomId }) => {
+      setRooms(prev => prev.filter(r => r._id !== roomId));
+      if (selectedRoomIdRef.current === roomId) {
+        selectedRoomIdRef.current = null;
+        setSelectedRoom(null);
+        setMessages([]);
+      }
+    };
+
+    const handleMessagesRead = ({ roomId, readerId }) => {
+      if (String(readerId) === myId) return;
+      if (selectedRoomIdRef.current !== roomId) return;
+      setMessages(prev => prev.map(m => (
+        String(m.sender?._id || m.sender) === myId && !m.read ? { ...m, read: true } : m
+      )));
+    };
+
+    const handleMessageError = ({ error }) => {
+      toast.error(error || 'Failed to send message');
     };
 
     socket.on('receive-message', handleIncomingMessage);
     socket.on('user-typing', handleUserTyping);
-    socket.on('message-edited', handleMessageEdited);
-    socket.on('message-reacted', handleMessageReacted);
+    socket.on('message-edited', replaceMessage);
+    socket.on('message-reacted', replaceMessage);
     socket.on('message-deleted', handleMessageDeleted);
+    socket.on('room-deleted', handleRoomDeleted);
+    socket.on('messages-read', handleMessagesRead);
+    socket.on('message-error', handleMessageError);
 
     return () => {
       socket.off('receive-message', handleIncomingMessage);
       socket.off('user-typing', handleUserTyping);
-      socket.off('message-edited', handleMessageEdited);
-      socket.off('message-reacted', handleMessageReacted);
+      socket.off('message-edited', replaceMessage);
+      socket.off('message-reacted', replaceMessage);
       socket.off('message-deleted', handleMessageDeleted);
+      socket.off('room-deleted', handleRoomDeleted);
+      socket.off('messages-read', handleMessagesRead);
+      socket.off('message-error', handleMessageError);
     };
-  }, [socket, selectedRoom]);
+  }, [socket, user?._id, fetchChatRooms]);
 
+  // Most recently active chat first
+  const sortedRooms = useMemo(() => {
+    const activity = (room) => new Date(room.lastMessage?.createdAt || room.updatedAt || room.createdAt || 0).getTime();
+    return [...rooms].sort((a, b) => activity(b) - activity(a));
+  }, [rooms]);
+
+  // Always render the freshest copy of the open room
+  const currentRoom = useMemo(() => (
+    selectedRoom ? (rooms.find(r => r._id === selectedRoom._id) || selectedRoom) : null
+  ), [rooms, selectedRoom]);
 
   const handleSelectRoom = (room) => {
-    setSelectedRoom(room);
-    fetchMessages(room._id);
+    if (selectedRoomIdRef.current === room._id) return;
+    openRoom(room);
   };
 
   const handleSendMessage = async (content, attachment, replyTo = null) => {
     if (!socket || !selectedRoom || (!content?.trim() && !attachment)) return;
+    if (!socket.connected) {
+      toast.error('You are offline. Reconnecting...');
+      throw new Error('Socket disconnected');
+    }
+    const roomId = selectedRoom._id;
 
     let mediaUrl = null;
     let type = 'text';
@@ -206,7 +317,7 @@ const ChatPage = () => {
     }
 
     socket.emit('send-message', {
-      roomId: selectedRoom._id,
+      roomId,
       content: content?.trim() || '',
       type,
       mediaUrl,
@@ -240,10 +351,9 @@ const ChatPage = () => {
       });
 
       const newRoom = response.data.room;
-      setRooms(prev => [newRoom, ...prev]);
-      setSelectedRoom(newRoom);
+      setRooms(prev => [newRoom, ...prev.filter(r => r._id !== newRoom._id)]);
       setShowUserList(false);
-      fetchMessages(newRoom._id);
+      openRoom(newRoom);
 
       toast.success('Chat started!');
     } catch (error) {
@@ -258,7 +368,8 @@ const ChatPage = () => {
     try {
       await axios.delete(`${API_URL}/api/chat/room/${roomId}`);
       setRooms(prev => prev.filter(r => r._id !== roomId));
-      if (selectedRoom && selectedRoom._id === roomId) {
+      if (selectedRoomIdRef.current === roomId) {
+        selectedRoomIdRef.current = null;
         setSelectedRoom(null);
         setMessages([]);
       }
@@ -270,6 +381,7 @@ const ChatPage = () => {
 
   const handleBackToChats = () => {
     // Clear selected room and messages
+    selectedRoomIdRef.current = null;
     setSelectedRoom(null);
     setMessages([]);
   };
@@ -445,8 +557,8 @@ const ChatPage = () => {
       {/* Desktop: Always show sidebar */}
       {!isMobile && (
         <ChatSidebar
-          rooms={rooms}
-          selectedRoom={selectedRoom}
+          rooms={sortedRooms}
+          selectedRoom={currentRoom}
           onSelectRoom={handleSelectRoom}
           onStartNewChat={() => setShowUserList(true)}
           onlineUsers={onlineUsers}
@@ -454,10 +566,10 @@ const ChatPage = () => {
       )}
 
       {/* Mobile: Show sidebar when no chat is selected */}
-      {isMobile && !selectedRoom && (
+      {isMobile && !currentRoom && (
         <ChatSidebar
-          rooms={rooms}
-          selectedRoom={selectedRoom}
+          rooms={sortedRooms}
+          selectedRoom={currentRoom}
           onSelectRoom={handleSelectRoom}
           onStartNewChat={() => setShowUserList(true)}
           onlineUsers={onlineUsers}
@@ -465,13 +577,16 @@ const ChatPage = () => {
       )}
 
       {/* Show chat window when a room is selected */}
-      {selectedRoom ? (
+      {currentRoom ? (
         <ChatWindow
-          room={selectedRoom}
+          key={currentRoom._id}
+          room={currentRoom}
           messages={messages}
+          onlineUsers={onlineUsers}
+          lastSeenMap={lastSeenMap}
           onSendMessage={handleSendMessage}
           onTyping={handleTyping}
-          onDeleteRoom={() => handleDeleteRoom(selectedRoom?._id)}
+          onDeleteRoom={() => handleDeleteRoom(currentRoom._id)}
           onBack={handleBackToChats}
           isMobile={isMobile}
           typingUser={typingUser}

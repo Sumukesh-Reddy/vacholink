@@ -113,7 +113,22 @@ router.get('/rooms', authenticateToken, async (req, res) => {
       .populate('participants', 'name email profilePhoto online lastSeen')
       .populate('lastMessage')
       .populate('groupAdmin', 'name profilePhoto')
-      .sort({ updatedAt: -1 });
+      .sort({ updatedAt: -1 })
+      .lean();
+
+    const unreadCounts = await Message.aggregate([
+      {
+        $match: {
+          roomId: { $in: rooms.map(r => r._id.toString()) },
+          sender: { $ne: req.user._id },
+          read: false,
+          deleted: { $ne: true }
+        }
+      },
+      { $group: { _id: '$roomId', count: { $sum: 1 } } }
+    ]);
+    const unreadMap = new Map(unreadCounts.map(u => [u._id, u.count]));
+    rooms.forEach(r => { r.unreadCount = unreadMap.get(r._id.toString()) || 0; });
 
     res.json({
       success: true,
@@ -145,6 +160,14 @@ router.delete('/room/:roomId', authenticateToken, async (req, res) => {
 
     await Message.deleteMany({ roomId });
     await Room.findByIdAndDelete(roomId);
+
+    // Remove the chat from every participant's screen in real time
+    const io = req.app.get('io');
+    if (io) {
+      room.participants.forEach(participantId => {
+        io.to(`user:${participantId}`).emit('room-deleted', { roomId });
+      });
+    }
 
     res.json({ success: true, message: 'Chat deleted' });
   } catch (error) {
@@ -186,10 +209,10 @@ router.get('/messages/:roomId', authenticateToken, async (req, res) => {
     // Reverse to get chronological order
     messages = messages.reverse();
 
-    await Message.updateMany(
+    const readResult = await Message.updateMany(
       {
         roomId,
-        receiver: req.user._id,
+        sender: { $ne: req.user._id },
         read: false
       },
       {
@@ -197,6 +220,13 @@ router.get('/messages/:roomId', authenticateToken, async (req, res) => {
         readAt: new Date()
       }
     );
+
+    const io = req.app.get('io');
+    if (io && readResult.modifiedCount > 0) {
+      room.participants.forEach(participantId => {
+        io.to(`user:${participantId}`).emit('messages-read', { roomId, readerId: req.user._id.toString() });
+      });
+    }
 
     res.json({
       success: true,

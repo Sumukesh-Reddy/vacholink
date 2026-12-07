@@ -10,7 +10,7 @@ const ChatSidebar = ({ rooms, selectedRoom, onSelectRoom, onStartNewChat, online
   const filteredRooms = rooms.filter(room => {
     if (!searchQuery) return true;
 
-    const otherParticipant = room.participants?.find(p => p._id !== user?._id?.toString()) || room.participants?.[0];
+    const otherParticipant = room.participants?.find(p => String(p._id) !== String(user?._id)) || room.participants?.[0];
     const searchLower = searchQuery.toLowerCase();
 
     return (
@@ -60,7 +60,7 @@ const ChatSidebar = ({ rooms, selectedRoom, onSelectRoom, onStartNewChat, online
 
       <div className="rooms-list">
         {filteredRooms.map(room => {
-          const otherParticipant = room.participants?.find(p => p._id !== user?._id?.toString()) || room.participants?.[0];
+          const otherParticipant = room.participants?.find(p => String(p._id) !== String(user?._id)) || room.participants?.[0];
           const isOnline = onlineUsers.has(otherParticipant?._id?.toString());
 
           return (
@@ -88,7 +88,17 @@ const ChatSidebar = ({ rooms, selectedRoom, onSelectRoom, onStartNewChat, online
                   )}
                 </div>
                 <div className="room-preview">
-                  {room.lastMessage?.content ? renderHighlightedText(room.lastMessage.content) : 'No messages yet'}
+                  {(() => {
+                    const last = room.lastMessage;
+                    if (!last) return 'No messages yet';
+                    const prefix = String(last.sender?._id || last.sender) === String(user?._id) ? 'You: ' : '';
+                    if (last.deleted) return `${prefix}🚫 Message deleted`;
+                    if (last.content) return <>{prefix}{renderHighlightedText(last.content)}</>;
+                    if (last.type === 'image') return `${prefix}📷 Photo`;
+                    if (last.type === 'video') return `${prefix}🎥 Video`;
+                    if (last.type === 'file') return `${prefix}📄 ${last.mediaName || 'File'}`;
+                    return 'No messages yet';
+                  })()}
                 </div>
               </div>
 
