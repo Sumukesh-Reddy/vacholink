@@ -80,6 +80,7 @@ app.get('/health', (req, res) => {
   res.json({
     success: true,
     message: 'Server is running',
+    uptimeSeconds: Math.round(process.uptime()),
     timestamp: new Date().toISOString()
   });
 });
